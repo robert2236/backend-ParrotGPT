@@ -1,7 +1,12 @@
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 RAIZ = Path(__file__).resolve().parent.parent
+
+# Carga .env (Supabase, Gemini, Clerk, ...) antes de leer cualquier variable.
+load_dotenv(RAIZ / ".env", override=False)
 
 # --- LLM CONFIGURACIÓN CON GEMINI ---
 PROVEEDOR_LLM = "gemini"

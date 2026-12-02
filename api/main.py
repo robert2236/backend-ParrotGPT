@@ -1,13 +1,25 @@
 import asyncio
+import json
 import os
+import re
+import sys
 import tempfile
 import uuid
 import shutil
 import psutil
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# Bootstrap: permite ejecutar `python api/main.py` (o `python -m api.main`)
+# sin instalar el paquete, agregando la raiz del proyecto al sys.path
+# ANTES de importar los paquetes locales `api` y `src`.
+_RAIZ = Path(__file__).resolve().parent.parent
+if str(_RAIZ) not in sys.path:
+    sys.path.insert(0, str(_RAIZ))
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 from api.database import (
     actualizar_nota,
@@ -29,6 +41,7 @@ from api.database import (
     listar_notas,
     obtener_estadisticas_tokens,
     obtener_nota,
+    obtener_sesion,
     set_preference,
     toggle_pin_sesion,
 )
@@ -50,11 +63,13 @@ from api.schemas import (
     UpdateSessionBody,
 )
 from api.auth import get_current_user_id
-from src.config import RETRIEVER_K
+from api.supabase_store import guardar_interaccion
+from src.config import RETRIEVER_K, RUTA_PDF
 from src.embeddings import obtener_modelo
 from src.llm import obtener_llm
 from src.loader import cargar_pdf
 from src.rag import formatear_documentos, obtener_prompt_por_modo
+from src.search_service import construir_bloque_web, search_web
 from src.splitter import fragmentar
 from src.vector_store import agregar_documentos
 from src.vector_store import buscar as buscar_vectorial
@@ -84,6 +99,43 @@ def _procesar_pdf_sync(ruta: str, sid: str, user_id: str) -> tuple[list, list]:
         frag.metadata["user_id"] = user_id
     agregar_documentos(fragmentos)
     return docs, fragmentos
+
+
+RUTA_PDF_SESIONES = RUTA_PDF / "sesiones"
+
+
+def _sid_seguro(sid: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:100] or "session"
+
+
+def _ruta_pdf_sesion(sid: str):
+    return RUTA_PDF_SESIONES / f"{_sid_seguro(sid)}.pdf"
+
+
+def _ruta_meta_sesion(sid: str):
+    return RUTA_PDF_SESIONES / f"{_sid_seguro(sid)}.json"
+
+
+def _guardar_pdf_sesion(sid: str, content: bytes, nombre: str, paginas: int, fragmentos: int):
+    RUTA_PDF_SESIONES.mkdir(parents=True, exist_ok=True)
+    _ruta_pdf_sesion(sid).write_bytes(content)
+    meta = {
+        "nombre": nombre,
+        "peso": len(content),
+        "paginas": paginas,
+        "fragmentos": fragmentos,
+    }
+    _ruta_meta_sesion(sid).write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _leer_meta_sesion(sid: str) -> dict | None:
+    ruta = _ruta_meta_sesion(sid)
+    if not ruta.exists():
+        return None
+    try:
+        return json.loads(ruta.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 
 @app.on_event("startup")
@@ -123,8 +175,10 @@ def health():
     embeddings_model = obtener_modelo()
     return {
         "status": "ok",
-        "modelo_llm": llm.model_name, # Asumiendo que el objeto LLM tiene un atributo 'model_name'
-        "embeddings": embeddings_model.model_name, # Asumiendo que el objeto Embeddings tiene un atributo 'model_name'
+        "modelo_llm": getattr(llm, "model_name", None) or llm.modelo_local,
+        "modo_llm": getattr(llm, "modo_actual", None),
+        "embeddings": getattr(embeddings_model, "model_name", None)
+        or getattr(embeddings_model, "model", None),
     }
 
 
@@ -138,10 +192,14 @@ def ask(req: AskRequest, user_id: str = Depends(get_current_user_id)):
         hay_docs = False
 
     if not hay_docs:
-        return AskResponse(
-            respuesta="No hay documentos indexados. Primero debes subir un PDF usando POST /api/upload.",
-            fuentes=[],
+        respuesta = (
+            "No hay documentos indexados. Primero debes subir un PDF usando POST /api/upload."
         )
+        # Se persiste igualmente para que el chat no quede vacío.
+        add_message(req.session_id, "user", req.pregunta, user_id=user_id)
+        add_message(req.session_id, "assistant", respuesta, user_id=user_id)
+        crear_o_actualizar_sesion(req.session_id, req.pregunta, user_id=user_id)
+        return AskResponse(respuesta=respuesta, fuentes=[])
 
     filtro = {"$and": [{"session_id": req.session_id}, {"user_id": user_id}]}
     retriever = obtener_retriever(k=RETRIEVER_K, filtro=filtro)
@@ -235,8 +293,13 @@ def chat_mejorado(req: ChatRequest, user_id: str = Depends(get_current_user_id))
                 "fr": "❌ Aucun document indexé. Le mode RAG nécessite des documents. Veuillez d'abord télécharger un PDF.",
                 "de": "❌ Keine indizierten Dokumente. RAG-Modus erfordert Dokumente. Bitte laden Sie zuerst eine PDF-Datei hoch.",
             }
+            respuesta_error = mensajes_error.get(idioma, mensajes_error["es"])
+            # Se persiste igualmente para que el chat no quede vacío.
+            add_message(req.session_id, "user", req.pregunta, user_id=user_id)
+            add_message(req.session_id, "assistant", respuesta_error, user_id=user_id)
+            crear_o_actualizar_sesion(req.session_id, req.pregunta, user_id=user_id)
             return ChatResponse(
-                respuesta=mensajes_error.get(idioma, mensajes_error["es"]),
+                respuesta=respuesta_error,
                 modo_usado="rag",
                 fuentes=[],
             )
@@ -247,6 +310,19 @@ def chat_mejorado(req: ChatRequest, user_id: str = Depends(get_current_user_id))
             retriever = obtener_retriever(k=RETRIEVER_K, filtro=filtro)
             docs = retriever.invoke(req.pregunta)
             contexto = formatear_documentos(docs)
+
+    # ========== BÚSQUEDA WEB (opcional) ==========
+    # Un fallo de red/rate limit no debe romper el chat: search_web ya
+    # retorna [] y loguea el error, además de este try/defensa extra.
+    web_sources: list[dict] = []
+    bloque_web = ""
+    if req.enable_web_search:
+        try:
+            web_sources = search_web(req.pregunta, max_results=3)
+        except Exception as e:
+            print(f"[search] Error inesperado en search_web: {e}")
+            web_sources = []
+        bloque_web = construir_bloque_web(web_sources, idioma)
 
     # ========== OBTENCIÓN DEL PROMPT DINÁMICO ==========
     template_prompt = obtener_prompt_por_modo(modo, idioma)
@@ -268,6 +344,15 @@ def chat_mejorado(req: ChatRequest, user_id: str = Depends(get_current_user_id))
             context=contexto if contexto else "[No relevant documents found]" if idioma == "en" else "[Ningún documento relevante encontrado]",
             historial=historial_texto,
             input=req.pregunta,
+        )
+
+    # ========== INYECCIÓN DE RESULTADOS WEB ==========
+    if bloque_web:
+        prompt_final = (
+            "=== CONTEXTO ADICIONAL: BÚSQUEDA WEB ===\n"
+            f"{bloque_web}\n"
+            "=== FIN BÚSQUEDA WEB ===\n\n"
+            f"{prompt_final}"
         )
 
     # ========== GENERACIÓN DE RESPUESTA ==========
@@ -310,7 +395,21 @@ def chat_mejorado(req: ChatRequest, user_id: str = Depends(get_current_user_id))
             idioma=idioma,
         )
     except Exception as e:
-        print(f"⚠️ Error al guardar estadísticas de tokens: {e}")
+        print(f"[tokens] Error al guardar estadisticas de tokens: {e}")
+
+    # ========== PERSISTIR INTERACCIÓN EN SUPABASE ==========
+    try:
+        guardar_interaccion(
+            session_id=req.session_id,
+            user_prompt=req.pregunta,
+            bot_response=respuesta,
+            sources=[w.get("url") for w in web_sources if w.get("url")],
+            user_id=user_id,
+            modo=modo,
+            idioma=idioma,
+        )
+    except Exception as e:
+        print(f"[supabase] Error al persistir la interacción: {e}")
 
     # ========== PREPARAR FUENTES ==========
     fuentes = []
@@ -325,6 +424,7 @@ def chat_mejorado(req: ChatRequest, user_id: str = Depends(get_current_user_id))
         modo_usado=modo,
         fuentes=fuentes,
         tokens_usados=tokens_usados,
+        web_sources=web_sources,
     )
 
 
@@ -400,6 +500,11 @@ async def upload_pdf(
     except Exception:
         pass
 
+    try:
+        _guardar_pdf_sesion(sid, content, file.filename, len(docs), len(fragmentos))
+    except Exception:
+        pass
+
     preview = fragmentos[0].page_content[:200] if fragmentos else ""
     respuesta = ""
 
@@ -441,6 +546,8 @@ Respuesta:"""
         "paginas": len(docs),
         "fragmentos": len(fragmentos),
         "preview": preview,
+        "pdf_url": f"/api/pdf/{sid}" if _ruta_pdf_sesion(sid).exists() else None,
+        "peso": len(content),
     }
 
 
@@ -452,26 +559,49 @@ def estado_upload(session_id: str, user_id: str = Depends(get_current_user_id)):
         where={"$and": [{"session_id": session_id}, {"user_id": user_id}]}
     )
     disponible = len(resultados.get("ids", [])) > 0
-    nombre_archivo = None
-    paginas = None
-    fragmentos = None
+    meta = _leer_meta_sesion(session_id)
+    nombre_archivo = (meta or {}).get("nombre")
+    paginas = (meta or {}).get("paginas")
+    fragmentos = (meta or {}).get("fragmentos")
+    peso = (meta or {}).get("peso")
     if disponible:
         metadatas = resultados.get("metadatas", [])
         if metadatas:
-            nombre_archivo = metadatas[0].get("source", "documento.pdf")
             fragmentos = len(metadatas)
             paginas_unicas = set()
             for m in metadatas:
-                page = m.get("page")
+                page = m.get("page", m.get("pagina"))
                 if page is not None:
                     paginas_unicas.add(page)
-            paginas = len(paginas_unicas)
+            if paginas_unicas:
+                paginas = len(paginas_unicas)
+            if not nombre_archivo:
+                nombre_archivo = metadatas[0].get("source") or "documento.pdf"
     return {
         "disponible": disponible,
         "nombre_archivo": nombre_archivo,
         "paginas": paginas,
         "fragmentos": fragmentos,
+        "peso": peso,
+        "pdf_url": f"/api/pdf/{session_id}" if _ruta_pdf_sesion(session_id).exists() else None,
     }
+
+
+@app.get("/api/pdf/{session_id}")
+def descargar_pdf(session_id: str, user_id: str = Depends(get_current_user_id)):
+    from src.vector_store import cargar_bd
+    bd = cargar_bd()
+    resultados = bd.get(
+        where={"$and": [{"session_id": session_id}, {"user_id": user_id}]}
+    )
+    if not resultados.get("ids") and not obtener_sesion(session_id, user_id):
+        raise HTTPException(404, "Documento no encontrado")
+    ruta = _ruta_pdf_sesion(session_id)
+    if not ruta.exists():
+        raise HTTPException(404, "El PDF de esta sesión ya no está disponible")
+    meta = _leer_meta_sesion(session_id)
+    nombre = (meta or {}).get("nombre") or ruta.name
+    return FileResponse(ruta, media_type="application/pdf", filename=nombre)
 
 
 @app.get("/test/api/upload/{session_id}")
@@ -568,6 +698,41 @@ def guardar_tema(body: dict):
     return {"theme": theme}
 
 
+# Modo de consulta e idioma que usa el frontend (ModeLanguageContext).
+MODOS_SOPORTADOS = ("rag", "general", "hibrido")
+IDIOMAS_SOPORTADOS = ("es", "en", "fr", "de")
+
+
+@app.get("/api/mode")
+def obtener_modo():
+    modo = (get_preference("mode") or "").lower()
+    return {"modo": modo if modo in MODOS_SOPORTADOS else "rag"}
+
+
+@app.put("/api/mode")
+def guardar_modo(body: dict):
+    modo = str(body.get("modo", "")).lower()
+    if modo not in MODOS_SOPORTADOS:
+        raise HTTPException(400, "Modo no válido. Use: 'rag', 'general' o 'hibrido'")
+    set_preference("mode", modo)
+    return {"modo": modo}
+
+
+@app.get("/api/language")
+def obtener_idioma():
+    idioma = (get_preference("language") or "").lower()
+    return {"idioma": idioma if idioma in IDIOMAS_SOPORTADOS else "es"}
+
+
+@app.put("/api/language")
+def guardar_idioma(body: dict):
+    idioma = str(body.get("idioma", "")).lower()[:2]
+    if idioma not in IDIOMAS_SOPORTADOS:
+        raise HTTPException(400, "Idioma no soportado. Use: 'es', 'en', 'fr' o 'de'")
+    set_preference("language", idioma)
+    return {"idioma": idioma}
+
+
 # --- CARPETAS ---
 
 @app.get("/api/carpetas", response_model=list[CarpetaResponse])
@@ -646,3 +811,21 @@ def editar_nota(nota_id: int, body: ActualizarNotaBody, user_id: str = Depends(g
 @app.delete("/api/notas/{nota_id}", status_code=204)
 def borrar_nota(nota_id: int, user_id: str = Depends(get_current_user_id)):
     eliminar_nota(nota_id, user_id=user_id)
+
+
+if __name__ == "__main__":
+    import os
+    import sys
+    from pathlib import Path
+
+    import uvicorn
+
+    # Permite ejecutar `python api/main.py` desde cualquier ubicacion:
+    # agrega la raiz del proyecto al sys.path (y a PYTHONPATH para el
+    # subproceso que levanta uvicorn con --reload) para resolver `api` y `src`.
+    raiz = str(Path(__file__).resolve().parent.parent)
+    if raiz not in sys.path:
+        sys.path.insert(0, raiz)
+    os.environ["PYTHONPATH"] = raiz + os.pathsep + os.environ.get("PYTHONPATH", "")
+
+    uvicorn.run("api.main:app", host="0.0.0.0", port=8000, reload=True)

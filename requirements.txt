@@ -18,5 +18,11 @@ requests
 cryptography
 pyjwt[crypto]
 psycopg2-binary
+streamlit
+# --- Búsqueda web ---
+ddgs
+#duckduckgo_search  # paquete renombrado a ddgs
+# --- Persistencia Supabase (REST) ---
+supabase
 #langchain-huggingface
 #sentence-transformers

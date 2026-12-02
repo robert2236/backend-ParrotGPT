@@ -2,11 +2,11 @@ import streamlit as st
 import tempfile
 import os
 from langchain_chroma import Chroma
-from langchain_ollama import OllamaLLM
 
-from src.config import LLM_MODELO, RUTA_BD_VECTORIAL, RETRIEVER_K
+from src.config import RUTA_BD_VECTORIAL, RETRIEVER_K
 from src.embeddings import obtener_modelo
 from src.loader import cargar_pdf
+from src.llm import obtener_llm
 from src.splitter import fragmentar
 
 st.set_page_config(page_title="ParrotGPT", page_icon="", layout="centered")
@@ -20,7 +20,7 @@ def iniciar_asistente():
     modelo_emb = obtener_modelo()
     bd = Chroma(persist_directory=RUTA_BD_VECTORIAL, embedding_function=modelo_emb)
     buscador = bd.as_retriever(search_kwargs={"k": RETRIEVER_K})
-    llm = OllamaLLM(model=LLM_MODELO)
+    llm = obtener_llm()
     return buscador, llm
 
 
@@ -114,7 +114,7 @@ with tab2:
         else:
             buscador_pdf = st.session_state.pdf_retriever
 
-        llm_pdf = OllamaLLM(model=LLM_MODELO)
+        llm_pdf = obtener_llm()
         st.success(f"Documento '{archivo.name}' listo.")
 
         if "mensajes_pdf" not in st.session_state:

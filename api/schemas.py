@@ -20,6 +20,7 @@ class ChatRequest(BaseModel):
     modo: str = "rag"  # "rag", "general", "hibrido"
     idioma: str = "es"  # "es", "en", "fr", "de"
     incluir_fuentes: bool = True
+    enable_web_search: bool = False  # inyecta resultados de búsqueda web en el prompt
 
 
 class ChatResponse(BaseModel):
@@ -28,6 +29,7 @@ class ChatResponse(BaseModel):
     modo_usado: str
     fuentes: list[dict] = []
     tokens_usados: dict = {}  # {"entrada": int, "salida": int}
+    web_sources: list[dict] = []  # {"title", "snippet", "url", "source"} si hubo búsqueda web
 
 
 # ==================== RESTO DE SCHEMAS ====================

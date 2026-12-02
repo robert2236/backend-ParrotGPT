@@ -5,6 +5,30 @@ from langchain_ollama import OllamaLLM
 from src.config import GEMINI_API_KEY, LLM_MODELO
 
 
+def _extraer_texto(contenido) -> str:
+    """Normaliza la respuesta del LLM a texto plano.
+
+    Gemini/LangChain puede devolver content como str, dict o lista de
+    bloques [{type, text, extras}, ...]. La columna de la BD solo admite str.
+    """
+    if isinstance(contenido, str):
+        return contenido
+    if isinstance(contenido, dict):
+        return str(contenido.get("text", contenido))
+    if isinstance(contenido, (list, tuple)):
+        partes = []
+        for bloque in contenido:
+            if isinstance(bloque, str):
+                partes.append(bloque)
+            elif isinstance(bloque, dict):
+                texto = bloque.get("text")
+                if isinstance(texto, str):
+                    partes.append(texto)
+        if partes:
+            return "\n".join(partes)
+    return str(contenido)
+
+
 class LLMManager:
     def __init__(
         self,
@@ -29,7 +53,7 @@ class LLMManager:
         api_key = GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
         if api_key:
             try:
-                print(f"🟢 Inicializando Gemini API ({self.modelo_remoto})...")
+                print(f"[init] Conectando a Gemini API ({self.modelo_remoto})...")
                 self._llm = ChatGoogleGenerativeAI(
                     model=self.modelo_remoto,
                     google_api_key=api_key,
@@ -39,10 +63,10 @@ class LLMManager:
                 self.modo_actual = "gemini"
                 return self._llm
             except Exception as e:
-                print(f"⚠️ Error al instanciar Gemini: {e}. Probando Ollama...")
+                print(f"[init] Error al instanciar Gemini: {e}. Probando Ollama...")
 
         # 2. Modo local con Ollama
-        print(f"🟠 Inicializando Ollama local ({self.modelo_local})...")
+        print(f"[init] Inicializando Ollama local ({self.modelo_local})...")
         self._llm = OllamaLLM(model=self.modelo_local)
         self.modo_actual = "ollama"
         return self._llm
@@ -55,12 +79,20 @@ class LLMManager:
                 respuesta = llm.invoke(prompt)
 
                 # Extraer tokens si está disponible (Gemini API)
-                if hasattr(respuesta, "response_metadata"):
+                usage = getattr(respuesta, "usage_metadata", None)
+                if not usage:
                     try:
                         usage = respuesta.response_metadata.get("usage", {})
+                    except Exception:
+                        usage = {}
+                if usage:
+                    try:
                         self.ultimo_usage = {
-                            "entrada": usage.get("prompt_tokens", 0),
-                            "salida": usage.get("candidates_tokens", 0) or usage.get("output_tokens", 0),
+                            "entrada": usage.get("input_tokens", usage.get("prompt_tokens", 0)),
+                            "salida": usage.get(
+                                "output_tokens",
+                                usage.get("candidates_tokens", 0),
+                            ),
                         }
                     except Exception:
                         pass
@@ -68,13 +100,13 @@ class LLMManager:
                 # Si usamos ChatGoogleGenerativeAI, la respuesta puede ser un objeto AIMessage.
                 # Extraemos el contenido textual limpio:
                 if hasattr(respuesta, "content"):
-                    return respuesta.content
-                return str(respuesta)
+                    return _extraer_texto(respuesta.content)
+                return _extraer_texto(respuesta)
 
             except Exception as e:
                 ultimo_error = e
                 print(
-                    f"⚠️ Fallo en intento {intento + 1}/{self.reintentos} "
+                    f"[retry] Fallo en intento {intento + 1}/{self.reintentos} "
                     f"({self.modo_actual}): {e}"
                 )
                 if intento < self.reintentos - 1:

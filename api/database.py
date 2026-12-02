@@ -1,22 +1,39 @@
 import os
 from datetime import datetime, timezone
+from urllib.parse import urlparse, urlunparse
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
 from src.config import RAIZ
 
+
+def _normalizar_url(url: str) -> str:
+    """Adapta la URL de Supabase/Postgres al driver psycopg2 de SQLAlchemy."""
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+psycopg2://", 1)
+    elif url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
+
+    # Supabase exige SSL y el pooler (puerto 6543) no acepta conexiones sin él.
+    if "sslmode=" not in url:
+        parsed = urlparse(url)
+        if parsed.hostname and parsed.hostname.endswith(
+            (".supabase.co", ".supabase.com", ".supabase.in")
+        ):
+            query = f"{parsed.query}&sslmode=require" if parsed.query else "sslmode=require"
+            url = urlunparse(parsed._replace(query=query))
+    return url
+
+
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 if DATABASE_URL:
-    # Render entrega URLs con 'postgres://' o 'postgresql://'.
-    # Forzamos el uso de 'postgresql+psycopg2://' para SQLAlchemy.
-    if DATABASE_URL.startswith("postgres://"):
-        DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
-    elif DATABASE_URL.startswith("postgresql://"):
-        DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
-        
-    engine = create_engine(DATABASE_URL)
+    engine = create_engine(
+        _normalizar_url(DATABASE_URL),
+        pool_pre_ping=True,   # descarta conexiones caídas antes de usarlas
+        pool_recycle=300,     # recicla conexiones idle cada 5 min
+    )
 else:
     # Fallback local usando SQLite
     RUTA_SQLITE = RAIZ / "data" / "historial.db"
@@ -101,6 +118,26 @@ class EstadísticaTokens(Base):
     modo = Column(String, default="rag")  # rag, general, hibrido
     idioma = Column(String, default="es")
     creado_en = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+
+
+class ChatInteraccion(Base):
+    """Interacción de chat persistida (fallback local/Postgres de Supabase).
+
+    Espejo de la tabla `chats` que usa supabase-py cuando hay credenciales
+    SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY/ANON_KEY en el entorno.
+    """
+
+    __tablename__ = "chat_interactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(String, index=True)
+    user_id = Column(String, index=True, nullable=True)
+    user_prompt = Column(Text)
+    bot_response = Column(Text)
+    sources = Column(Text, default="[]")  # JSON con las URLs usadas
+    modo = Column(String, default="general")
+    idioma = Column(String, default="es")
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 def init_db():
@@ -245,6 +282,16 @@ def crear_o_actualizar_sesion(session_id: str, titulo: str, user_id: str | None 
         db.add(sesion)
     db.commit()
     db.close()
+
+
+def obtener_sesion(session_id: str, user_id: str | None = None):
+    db = SessionLocal()
+    q = db.query(Sesion).filter(Sesion.session_id == session_id)
+    if user_id:
+        q = q.filter(Sesion.user_id == user_id)
+    sesion = q.first()
+    db.close()
+    return sesion
 
 
 def eliminar_sesion(session_id: str, user_id: str | None = None):
