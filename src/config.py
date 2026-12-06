@@ -20,6 +20,16 @@ CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
 RETRIEVER_K = 4
 
+# --- VISIÓN (descripción de imágenes embebidas en PDFs con Gemini) ---
+ENABLE_IMAGE_DESCRIPTIONS = (
+    os.getenv("ENABLE_IMAGE_DESCRIPTIONS", "true").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+VISION_MIN_PX = int(os.getenv("VISION_MIN_PX", "100"))
+VISION_MAX_POR_PAGINA = int(os.getenv("VISION_MAX_POR_PAGINA", "3"))
+VISION_MAX_IMAGENES = int(os.getenv("VISION_MAX_IMAGENES", "20"))
+VISION_MODELO = os.getenv("VISION_MODELO", "gemini-2.5-flash")
+
 RUTA_PDF = RAIZ / "data" / "pdf"
 RUTA_BD_VECTORIAL = str(RAIZ / "data" / "vectorial")
 

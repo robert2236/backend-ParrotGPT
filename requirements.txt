@@ -4,6 +4,7 @@ python-dotenv
 pydantic
 sqlalchemy
 pdfplumber
+pypdfium2
 langchain-core
 langchain-text-splitters
 langchain-chroma
